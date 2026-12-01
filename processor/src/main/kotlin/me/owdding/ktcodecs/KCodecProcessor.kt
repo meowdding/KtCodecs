@@ -38,37 +38,47 @@ internal class KCodecProcessor(
             .forEach { builtinCodecs.add(it, logger) }
 
         val annotated = resolver.getSymbolsWithAnnotation(GenerateCodec::class.qualifiedName!!).toList()
-        val validGeneratedCodecs = annotated.filter { RecordCodecGenerator.isValid(it, logger, builtinCodecs) }
+        val validGenerateCodecsClasses = mutableListOf<KSClassDeclaration>()
+        val validGenerateCodecObjects = mutableListOf<KSClassDeclaration>()
+        annotated.forEach { RecordCodecGenerator.isValid(it, logger, builtinCodecs, validGenerateCodecsClasses, validGenerateCodecObjects) }
         RecordCodecGenerator.builtinCodec = builtinCodecs
 
-        val instances = validGeneratedCodecs.associateWith() {
-            val lazy = it.getField<GenerateCodec, Boolean>("generateLazy")!!
-            val default = it.getField<GenerateCodec, Boolean>("generateDefault")!!
-            val method = it.getField<GenerateCodec, Boolean>("createCodecMethod")!!
-            val generic = it is KSClassDeclaration && it.typeParameters.isNotEmpty()
+        fun KSClassDeclaration.toData(): GenerateCodecData {
+            val generateLazy = this.getField<GenerateCodec, Boolean>("generateLazy")!!
+            val generateDefault = this.getField<GenerateCodec, Boolean>("generateDefault")!!
+            val createCodecMethod = this.getField<GenerateCodec, Boolean>("createCodecMethod")!!
+            val includeInLookup = this.getField<GenerateCodec, Boolean>("includeInLookup")!!
+            val isGeneric = this.typeParameters.isNotEmpty()
 
-            GenerateCodecData(
-                lazy,
-                default,
-                method,
-                generic,
+            return GenerateCodecData(
+                this,
+                generateLazy,
+                generateDefault,
+                createCodecMethod,
+                includeInLookup,
+                isGeneric,
             )
         }
 
-        val generatedLazyCodecs = instances.filter { (_, key) -> key.generateLazy && !key.isGeneric }
-            .map { (value, key) -> RecordCodecGenerator.generateCodec(key, value, true) }
-        val generatedCodecs = instances.filter { (_, key) -> key.generateDefault && !key.isGeneric }
-            .map { (value, key) -> RecordCodecGenerator.generateCodec(key, value, false) }
+        val instances = validGenerateCodecsClasses.map { it.toData() }
+        val objectInstances = validGenerateCodecObjects.map { it.toData() }
 
-        val generatedLazyGenericCodecs = instances.filter { (_, key) -> key.generateLazy && key.isGeneric }
-            .map { (value, key) -> RecordCodecGenerator.generateGenericCodec(key, value, true) }
-        val generatedGenericCodecs = instances.filter { (_, key) -> key.generateDefault && key.isGeneric }
-            .map { (value, key) -> RecordCodecGenerator.generateGenericCodec(key, value, false) }
+        val generatedLazyCodecs = instances.filter { data -> data.generateLazy && !data.isGeneric }
+            .map { data -> RecordCodecGenerator.generateCodec(data, true) }
+        val generatedCodecs = instances.filter { data -> data.generateDefault && !data.isGeneric }
+            .map { data -> RecordCodecGenerator.generateCodec(data, false) }
 
-        val lazyCodecCreators = instances.filter { (_, key) -> key.generateLazy && key.createCodecMethod }
-            .map { (value, key) -> CreatorMethodGenerator.createMethod(key, value, true) }
-        val codecCreators = instances.filter { (_, key) -> key.createCodecMethod && key.generateDefault }
-            .map { (value, key) -> CreatorMethodGenerator.createMethod(key, value, false) }
+        val generatedLazyGenericCodecs = instances.filter { data -> data.generateLazy && data.isGeneric }
+            .map { data -> RecordCodecGenerator.generateGenericCodec(data, true) }
+        val generatedGenericCodecs = instances.filter { data -> data.generateDefault && data.isGeneric }
+            .map { data -> RecordCodecGenerator.generateGenericCodec(data, false) }
+
+        val lazyCodecCreators = instances.filter { data -> data.generateLazy && data.createCodecMethod }
+            .map { data -> CreatorMethodGenerator.createMethod(data, true) }
+        val codecCreators = instances.filter { data -> data.createCodecMethod && data.generateDefault }
+            .map { data -> CreatorMethodGenerator.createMethod(data, false) }
+
+        val generatedObjectCodecs = objectInstances.map { RecordCodecGenerator.generateObjectUnitCodec(it) }
 
         val dependencies = Dependencies(true, *annotated.mapNotNull { it.containingFile }.toTypedArray())
         createBuiltin(generator, dependencies, "EnumCodec", BuiltinCodecClasses.ENUM_CODEC)
@@ -90,6 +100,9 @@ internal class KCodecProcessor(
         val warnings = listOf("UNCHECKED_CAST", "PLATFORM_CLASS_MAPPED_TO_KOTLIN", "FunctionName", "LocalVariableName",
             "RemoveRedundantQualifierName", "RemoveExplicitTypeArguments", "RedundantVisibilityModifier", "unused",
             "RedundantCompanionReference", "DEPRECATION")
+        // @file:OptIn(ExperimentalUuidApi::class)
+
+        val optIns = listOf("kotlin.uuid.ExperimentalUuidApi::class")
 
         val file = FileSpec.builder(context.generatedPackage, "${context.projectName}Codecs")
             .indent("    ")
@@ -99,6 +112,11 @@ internal class KCodecProcessor(
                     this.addMember(warnings.joinToString { "\"$it\"" })
                 }.build(),
             )
+            .addAnnotation(
+                AnnotationSpec.builder(ClassName("kotlin", "OptIn")).apply {
+                    this.addMember(optIns.joinToString())
+                }.build()
+            )
             .addType(
                 TypeSpec.objectBuilder("${context.projectName}Codecs").apply {
                     this.addModifiers(KModifier.INTERNAL)
@@ -106,6 +124,7 @@ internal class KCodecProcessor(
                     this.addProperties(generatedCodecs)
                     this.addProperties(generatedLazyCodecs)
                     this.addProperties(dispatchCodecs)
+                    this.addProperties(generatedObjectCodecs)
 
                     this.addFunctions(generatedLazyGenericCodecs)
                     this.addFunctions(generatedGenericCodecs)
@@ -177,15 +196,16 @@ internal class KCodecProcessor(
                                 )
                             )
                             this.addCode("return when (type.getClass()) {\n")
-                            for (codec in validGeneratedCodecs.filter { it.getField<GenerateCodec, Boolean>("generateLazy")!! }) {
-                                val string = codec.getField<NamedCodec, String>("name")
+                            for (data in instances.filter { it.includeInLookup && it.generateLazy }) {
+                                val declaration = data.declaration
+                                val string = declaration.getField<NamedCodec, String>("name")
 
                                 val codecName =
-                                    (string ?: (codec as KSClassDeclaration).simpleName.asString()) + "Codec"
+                                    (string ?: declaration.simpleName.asString()) + "Codec"
                                 this.addCode(
                                     "    %T::class.java -> Lazy%L\n",
-                                    (codec as KSClassDeclaration).toClassName(),
-                                    codecName + addArgumentTypesIfNeeded(codec),
+                                    declaration.toClassName(),
+                                    codecName + addArgumentTypesIfNeeded(declaration),
                                 )
                             }
                             this.addCode("    else -> CodecUtils.toLazy(getMapCodec(type))\n")
@@ -277,16 +297,17 @@ internal class KCodecProcessor(
                             }.forEach { (type, info) ->
                                 this.addCode("        %T::class.java -> ${info.codec}\n", type)
                             }
-                            for (codec in validGeneratedCodecs.filter { it.getField<GenerateCodec, Boolean>("generateDefault")!! }) {
-                                val string = codec.getField<NamedCodec, String>("name")
+                            for (data in (instances + objectInstances).filter { it.includeInLookup && it.generateDefault }) {
+                                val declaration = data.declaration
+                                val string = declaration.getField<NamedCodec, String>("name")
 
                                 val codecName =
-                                    (string ?: (codec as KSClassDeclaration).simpleName.asString()) + "Codec"
+                                    (string ?: declaration.simpleName.asString()) + "Codec"
 
                                 this.addCode(
                                     "        %T::class.java -> %L\n",
-                                    (codec as KSClassDeclaration).toClassName(),
-                                    codecName + addArgumentTypesIfNeeded(codec),
+                                    declaration.toClassName(),
+                                    codecName + addArgumentTypesIfNeeded(declaration),
                                 )
                             }
                             this.addCode("        else -> throw IllegalArgumentException(\"Unknown codec for type: \$type\")\n")

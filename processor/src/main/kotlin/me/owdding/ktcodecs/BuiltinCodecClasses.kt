@@ -155,6 +155,7 @@ internal object BuiltinCodecClasses {
                 { it.toString() }
             )
             
+            @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
             val KOTLIN_UUID_CODEC = Codec.STRING.xmap(
                 { Uuid.parse(it) },
                 { it.toString() },

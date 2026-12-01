@@ -10,6 +10,12 @@ annotation class GenerateCodec(
     val generateDefault: Boolean = true,
     val generateLazy: Boolean = false,
     val createCodecMethod: Boolean = false,
+    /**
+     * If the generated codec should be added to the lookup methods such as `getCodec`, `getMapCodec`, etc.
+     *
+     * Requires either [generateLazy] or [generateDefault] to be `true`
+     */
+    val includeInLookup: Boolean = true,
 )
 
 @Retention(AnnotationRetention.SOURCE)
@@ -17,6 +23,10 @@ annotation class GenerateCodec(
 annotation class GenerateDispatchCodec(
     val value: KClass<*>,
     val typeKey: String = "type",
+    /**
+     * If the generated codec should be added to the lookup methods such as `getCodec`, `getMapCodec`, etc.
+     */
+    val includeInLookup: Boolean = true,
 )
 
 @Retention(AnnotationRetention.SOURCE)

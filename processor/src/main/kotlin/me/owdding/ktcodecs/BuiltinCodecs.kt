@@ -43,7 +43,7 @@ internal class BuiltinCodecs : MutableMap<TypeName, Info> by mutableMapOf(){
         this.add("com.google.gson", "JsonElement", "CodecUtils.JSON_ELEMENT_CODEC")
     }
 
-    fun add(packageName: String, className: String, codec: String, keyable: Boolean = false) = add(ClassName(packageName, className), codec, keyable)
+    private fun add(packageName: String, className: String, codec: String, keyable: Boolean = false) = add(ClassName(packageName, className), codec, keyable)
 
     fun add(type: TypeName, value: String, keyable: Boolean = false, mapCodec: Boolean = false): Boolean {
         if (type !in codecs) {

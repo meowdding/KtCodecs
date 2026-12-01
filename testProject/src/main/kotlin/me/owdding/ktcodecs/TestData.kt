@@ -3,6 +3,9 @@ package me.owdding.ktcodecs
 import com.mojang.datafixers.util.Either
 import com.mojang.serialization.Codec
 
+@GenerateCodec
+object TestObject
+
 data class Complex(val namespace: String, val path: String) {
 
     companion object {

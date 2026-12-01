@@ -11,8 +11,10 @@ import me.owdding.kotlinpoet.CodeBlock
 import me.owdding.kotlinpoet.FunSpec
 import me.owdding.kotlinpoet.KModifier
 import me.owdding.kotlinpoet.ParameterSpec
+import me.owdding.kotlinpoet.ParameterizedTypeName
 import me.owdding.kotlinpoet.ParameterizedTypeName.Companion.parameterizedBy
 import me.owdding.kotlinpoet.PropertySpec
+import me.owdding.kotlinpoet.TypeName
 import me.owdding.kotlinpoet.TypeVariableName
 import me.owdding.kotlinpoet.asClassName
 import me.owdding.kotlinpoet.joinToCode
@@ -34,6 +36,7 @@ import me.owdding.ktcodecs.utils.*
 import me.owdding.ktcodecs.utils.AnnotationUtils.getAnnotationInstance
 import me.owdding.ktcodecs.utils.AnnotationUtils.getField
 import me.owdding.ktcodecs.utils.AnnotationUtils.hasAnnotation
+import me.owdding.ktcodecs.utils.AnnotationUtils.isType
 import me.owdding.ktcodecs.utils.AnnotationUtils.resolveClassName
 import me.owdding.ktcodecs.utils.COLLECTION
 import me.owdding.ktcodecs.utils.DOUBLE
@@ -89,27 +92,21 @@ internal object RecordCodecGenerator {
         logger.error("Failed to validate record codec parameter ${parameter.name?.asString()} for ${declaration.location}")
     }.getOrThrow()
 
-    fun isValid(declaration: KSAnnotated?, logger: KSPLogger, builtinCodecs: BuiltinCodecs): Boolean {
-        if (declaration !is KSClassDeclaration) {
-            logger.error("Declaration is not a class")
-        } else if (declaration.modifiers.contains(Modifier.INLINE)) {
-            logger.error("@GenerateCodec can only be applied to non-inline classes")
-        } else if (!declaration.isPublic() && !declaration.isInternal()) {
-            logger.error("@GenerateCodec can only be applied to public or internal classes")
-        } else if (Modifier.DATA !in declaration.modifiers) {
-            logger.error("@GenerateCodec can only be applied to data classes")
+    private fun isValidDataClass(declaration: KSClassDeclaration, logger: KSPLogger, builtinCodecs: BuiltinCodecs): Boolean {
+        if (Modifier.DATA !in declaration.modifiers) {
+            logger.error("@GenerateCodec can only be applied to data classes and objects")
         } else if (declaration.primaryConstructor == null) {
-            logger.error("@GenerateCodec can only be applied to classes with a primary constructor")
+            logger.error("@GenerateCodec can only be applied to data classes with a primary constructor")
         } else if (declaration.primaryConstructor!!.parameters.isEmpty()) {
-            logger.error("@GenerateCodec can only be applied to classes with a primary constructor that has parameters")
+            logger.error("@GenerateCodec can only be applied to data classes with a primary constructor that has parameters")
         } else if (declaration.primaryConstructor!!.parameters.size > MAX_PARAMETERS) {
             logger.error(
-                "@GenerateCodec can only be applied to classes with a primary constructor that has at most $MAX_PARAMETERS parameters",
+                "@GenerateCodec can only be applied to data classes with a primary constructor that has at most $MAX_PARAMETERS parameters",
             )
         } else if (declaration.typeParameters.isNotEmpty() && declaration.getField<GenerateCodec, Boolean>("createCodecMethod") == true) {
-            logger.error("@GenerateCodec(createCodecMethod = true) is not supported on generic classes")
+            logger.error("@GenerateCodec(createCodecMethod = true) is not supported on generic data classes")
         } else if (declaration.typeParameters.isNotEmpty() && declaration.hasAnnotation<NamedCodec>()) {
-            logger.error("@NamedCodec is not supported on generic classes")
+            logger.error("@NamedCodec is not supported on generic data classes")
         } else if (!declaration.primaryConstructor!!.parameters.all {
                 isValid(
                     it,
@@ -119,9 +116,48 @@ internal object RecordCodecGenerator {
                 )
             }) {
             logger.error(
-                "@GenerateCodec can only be applied to classes with a primary constructor that has valid parameters, view the error above for more information",
+                "@GenerateCodec can only be applied to data classes with a primary constructor that has valid parameters, view the error above for more information",
             )
         } else {
+            return true
+        }
+        return false
+    }
+
+    private fun isValidObject(declaration: KSClassDeclaration, logger: KSPLogger): Boolean {
+        if (declaration.getField<GenerateCodec, Boolean>("createCodecMethod")!!) {
+            logger.error("@GenerateCodec(createCodecMethod = true) cannot be used on objects")
+        } else if (declaration.getField<GenerateCodec, Boolean>("generateLazy")!!) {
+            logger.error("@GenerateCodec(generateLazy = true) cannot be used on objects")
+        } else if (!declaration.getField<GenerateCodec, Boolean>("generateDefault")!!) {
+            logger.error("@GenerateCodec(generateDefault = false) cannot be used on objects")
+        } else {
+            return true
+        }
+        return false
+    }
+
+    fun isValid(declaration: KSAnnotated?, logger: KSPLogger, builtinCodecs: BuiltinCodecs, validClasses: MutableList<KSClassDeclaration>, validObjects: MutableList<KSClassDeclaration>): Boolean {
+        if (declaration !is KSClassDeclaration) {
+            logger.error("Declaration is not a class")
+        } else if (declaration.modifiers.contains(Modifier.INLINE)) {
+            logger.error("@GenerateCodec can only be applied to non-inline classes")
+        } else if (!declaration.isPublic() && !declaration.isInternal()) {
+            logger.error("@GenerateCodec can only be applied to public or internal classes")
+        } else if (declaration.getField<GenerateCodec, Boolean>("includeInLookup")!! && !declaration.getField<GenerateCodec, Boolean>("generateDefault")!! && declaration.getField<GenerateCodec, Boolean>("generateLazy")!!) {
+            logger.error("@GenerateCodec(includeInLookup = true) requires having generateDefault or generateLazy set to true")
+        } else if (declaration.classKind != ClassKind.CLASS && declaration.classKind != ClassKind.OBJECT) {
+            logger.error("@GenerateCodec can only be used on not a class or object")
+        } else if (declaration.classKind == ClassKind.CLASS && !isValidDataClass(declaration, logger, builtinCodecs)) {
+            return false
+        } else if (declaration.classKind == ClassKind.OBJECT && !isValidObject(declaration, logger)) {
+            return false
+        } else {
+            when (declaration.classKind) {
+                ClassKind.CLASS -> validClasses.add(declaration)
+                ClassKind.OBJECT -> validObjects.add(declaration)
+                else -> error("This should be unreachable")
+            }
             return true
         }
         return false
@@ -143,9 +179,7 @@ internal object RecordCodecGenerator {
         isInlined: Boolean = false,
         isCompact: Boolean = false,
     ) {
-        val isCompact = isCompact || type.annotations.any {
-            it.annotationType.resolve().toClassName() == Compact::class.java.asClassName()
-        }
+        val isCompact = isCompact || type.annotations.any { it.isType(Compact::class) }
         val typeDeclaration = type.declaration
 
         if (typeDeclaration is KSTypeParameter) {
@@ -557,159 +591,104 @@ internal object RecordCodecGenerator {
     internal operator fun Range.component1(): Long = this.from
     internal operator fun Range.component2(): Long = this.to
 
-    // TODO: merge some logic between this and generateCodec, as like half of it is exactly the same
-    fun generateGenericCodec(annotation: GenerateCodecData, declaration: KSAnnotated, lazy: Boolean): FunSpec =
-        runCatching {
-            if (declaration !is KSClassDeclaration) {
-                throw IllegalArgumentException("Declaration is not a class")
-            }
+    private fun <T> catchGenerating(data: GenerateCodecData, lazy: Boolean, block: (declaration: KSClassDeclaration, codecName: String) -> T): T {
+        val declaration = data.declaration
+        return runCatching {
             val string = declaration.getField<NamedCodec, String>("name")
-
             val codecName = (if (lazy) "Lazy" else "") + (string ?: declaration.simpleName.asString()) + "Codec"
 
-            val currentTypeParameters = declaration.typeParameters
-            val classType = declaration.toClassName().parameterizedBy(declaration.typeVariables())
-            val codecType = MAP_CODEC_TYPE.parameterizedBy(if (lazy) LAZY.parameterizedBy(classType) else classType)
+            string?.let { builtinCodec.addGeneratedNamedCodec(it, codecName) }
 
-            if (string != null) {
-                builtinCodec.addGeneratedNamedCodec(string, codecName)
-            }
-
-            return@runCatching FunSpec.builder(codecName).apply {
-                val typeParameters = List(currentTypeParameters.size) { index ->
-                    val typeParameter = currentTypeParameters[index]
-                    ParameterSpec.builder(typeParameter.uniqueName(), KTYPE).build()
-                }
-                this.addParameters(typeParameters)
-                this.returns(codecType)
-                this.addTypeVariables(declaration.typeVariables())
-                this.addModifiers(KModifier.PUBLIC)
-                this.addCode(CodeBlock.builder().apply {
-                    add("return ")
-                    add("CodecUtils.lazyMapCodec {\n")
-                    indent()
-                    add("%T.mapCodec {\n", RECORD_CODEC_BUILDER_TYPE)
-                    indent()
-                    add("it.group(\n")
-
-                    indent()
-                    for (parameter in declaration.primaryConstructor!!.parameters) {
-                        try {
-                            createEntry(parameter, declaration, lazy)
-                        } catch (t: Throwable) {
-                            logger.error("Failed to create codec for ${declaration.location}")
-                            throw t
-                        }
-                    }
-
-                    val args = extractNames(declaration)
-                    unindent()
-
-                    if (annotation.createCodecMethod) {
-                        add(").apply(it, ::create$codecName)")
-
-                    } else {
-
-                        add(").apply(it) { ${args.joinToString(", ") { "p_${it.first}" }} -> \n")
-
-                        indent()
-                        if (lazy) {
-                            add("lazy {")
-                        }
-                        RecordCodecInstanceGenerator.generateCodecInstance(
-                            this,
-                            args,
-                            declaration
-                        )
-                        if (lazy) {
-                            add("}")
-                        }
-                        unindent()
-
-                        add("}\n")
-                    }
-                    unindent()
-                    add("}\n")
-                    unindent()
-                    add("}\n")
-                }.build())
-            }.build()
+            block(declaration, codecName)
         }.onFailure {
-            logger.error("Failed to generate ${"lazy".takeIf { lazy } ?: ""}record codec for ${declaration.location}")
+            logger.error("Failed to generate ${if (lazy) "lazy " else ""}record codec for ${declaration.location}")
         }.getOrThrow()
+    }
 
-    fun generateCodec(annotation: GenerateCodecData, declaration: KSAnnotated, lazy: Boolean): PropertySpec =
-        runCatching {
-            if (declaration !is KSClassDeclaration) {
-                throw IllegalArgumentException("Declaration is not a class")
+    private fun codecBody(
+        data: GenerateCodecData,
+        codecName: String,
+        lazy: Boolean,
+    ): CodeBlock = CodeBlock.builder().apply {
+        val declaration = data.declaration
+
+        add("CodecUtils.lazyMapCodec {\n")
+
+        indent()
+        add("%T.mapCodec {\n", RECORD_CODEC_BUILDER_TYPE)
+
+        indent()
+        add("it.group(\n")
+
+        indent()
+        for (parameter in declaration.primaryConstructor!!.parameters) {
+            try {
+                createEntry(parameter, declaration, lazy)
+            } catch (t: Throwable) {
+                logger.error("Failed to create codec for ${declaration.location}")
+                throw t
             }
-            val string = declaration.getField<NamedCodec, String>("name")
+        }
 
-            val codecName = (if (lazy) "Lazy" else "") + (string ?: declaration.simpleName.asString()) + "Codec"
+        val args = extractNames(declaration)
+        unindent()
 
-            val classType = declaration.toClassName()
-            val codecType = MAP_CODEC_TYPE.parameterizedBy(if (lazy) LAZY.parameterizedBy(classType) else classType)
+        if (data.createCodecMethod) {
+            add(").apply(it, ::create$codecName)")
+        } else {
+            add(").apply(it) { ${args.joinToString(", ") { "p_${it.first}" }} -> \n")
 
-            if (string != null) {
-                builtinCodec.addGeneratedNamedCodec(string, codecName)
-            }
+            indent()
+            if (lazy) add("lazy {")
 
-            return@runCatching PropertySpec.builder(codecName, codecType)
-                .addModifiers(KModifier.PUBLIC)
-                .initializer(
-                    CodeBlock.builder().apply {
-                        add("CodecUtils.lazyMapCodec {\n")
-                        indent()
-                        add("%T.mapCodec {\n", RECORD_CODEC_BUILDER_TYPE)
-                        indent()
-                        add("it.group(\n")
+            RecordCodecInstanceGenerator.generateCodecInstance(this, args, declaration)
 
-                        indent()
-                        for (parameter in declaration.primaryConstructor!!.parameters) {
-                            try {
-                                createEntry(parameter, declaration, lazy)
-                            } catch (t: Throwable) {
-                                logger.error("Failed to create codec for ${declaration.location}")
-                                throw t
-                            }
-                        }
+            if (lazy) add("}")
+            unindent()
 
-                        val args = extractNames(declaration)
-                        unindent()
+            add("}\n")
+        }
 
-                        if (annotation.createCodecMethod) {
-                            add(").apply(it, ::create$codecName)")
+        unindent()
+        add("}\n")
 
-                        } else {
+        unindent()
+        add("}\n")
+    }.build()
 
-                            add(").apply(it) { ${args.joinToString(", ") { "p_${it.first}" }} -> \n")
+    private fun codecType(classType: TypeName, lazy: Boolean): ParameterizedTypeName {
+        return MAP_CODEC_TYPE.parameterizedBy(if (lazy) LAZY.parameterizedBy(classType) else classType)
+    }
 
-                            indent()
-                            if (lazy) {
-                                add("lazy {")
-                            }
-                            RecordCodecInstanceGenerator.generateCodecInstance(
-                                this,
-                                args,
-                                declaration
-                            )
-                            if (lazy) {
-                                add("}")
-                            }
-                            unindent()
+    fun generateObjectUnitCodec(data: GenerateCodecData): PropertySpec = catchGenerating(data, false) { declaration, codecName ->
+        PropertySpec.builder(codecName, codecType(declaration.toClassName(), false))
+            .addModifiers(KModifier.PUBLIC)
+            .initializer(
+                CodeBlock.builder()
+                    .add("MapCodec.unit { %T }", declaration.toClassName())
+                    .build()
+            ).build()
+    }
 
-                            add("}\n")
-                        }
-                        unindent()
-                        add("}\n")
-                        unindent()
-                        add("}\n")
-                    }.build(),
-                )
-                .build()
-        }.onFailure {
-            logger.error("Failed to generate ${"lazy".takeIf { lazy } ?: ""}record codec for ${declaration.location}")
-        }.getOrThrow()
+    fun generateGenericCodec(data: GenerateCodecData, lazy: Boolean): FunSpec = catchGenerating(data, lazy) { declaration, codecName ->
+        val typeVariables = declaration.typeVariables()
+        val classType = declaration.toClassName().parameterizedBy(typeVariables)
+
+        FunSpec.builder(codecName)
+            .addModifiers(KModifier.PUBLIC)
+            .addTypeVariables(typeVariables)
+            .addParameters(declaration.typeParameters.map { ParameterSpec.builder(it.uniqueName(), KTYPE).build() })
+            .returns(codecType(classType, lazy))
+            .addCode("return %L", codecBody(data, codecName, lazy))
+            .build()
+    }
+
+    fun generateCodec(data: GenerateCodecData, lazy: Boolean): PropertySpec = catchGenerating(data, lazy) { declaration, codecName ->
+        PropertySpec.builder(codecName, codecType(declaration.toClassName(), lazy))
+            .addModifiers(KModifier.PUBLIC)
+            .initializer(codecBody(data, codecName, lazy))
+            .build()
+    }
 
     enum class Type {
         DEFAULT,

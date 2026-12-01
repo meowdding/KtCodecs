@@ -9,9 +9,9 @@ import kotlin.reflect.KClass
 
 internal object AnnotationUtils {
 
-    fun <T : Any> KSAnnotated.getAnnotation(clazz: KClass<T>): KSAnnotation? = this.annotations.firstOrNull {
-        it.annotationType.resolve().toClassName().canonicalName == clazz.qualifiedName
-    }
+    fun KSAnnotation.isType(clazz: KClass<*>): Boolean = annotationType.resolveClassName().canonicalName == clazz.qualifiedName
+    fun <T : Any> KSAnnotated.getAnnotation(clazz: KClass<T>): KSAnnotation? = this.annotations.firstOrNull { it.isType(clazz) }
+
     inline fun <reified T : Any> KSAnnotated.getAnnotation(): KSAnnotation? = getAnnotation(T::class)
 
     inline fun <reified T : Any> KSAnnotated.hasAnnotation(): Boolean = getAnnotation<T>() != null

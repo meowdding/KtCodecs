@@ -30,8 +30,9 @@ internal object DispatchCodecGenerator {
         }
         val type = declaration.getField<GenerateDispatchCodec, KSType>("value")!!
         val typeKey = declaration.getField<GenerateDispatchCodec, String>("typeKey") ?: "type"
+        val includeInLookup = declaration.getField<GenerateDispatchCodec, Boolean>("includeInLookup")!!
 
-        builtinCodecs.add(type.toTypeName(), type.toClassName().simpleName + "Codec", mapCodec = true)
+        if (includeInLookup) builtinCodecs.add(type.toTypeName(), type.toClassName().simpleName + "Codec", mapCodec = true)
 
         return@runCatching PropertySpec.builder(type.toClassName().simpleName + "Codec",
             MAP_CODEC_TYPE.parameterizedBy(type.toClassName()))
